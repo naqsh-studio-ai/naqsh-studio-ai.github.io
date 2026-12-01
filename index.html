@@ -1,9 +1,9 @@
 <!DOCTYPE html>
 <html lang="fa" dir="rtl">
 <head>
-  <meta charset="UTF-8" />
+  <meta charset="UTF-8" /><meta name="naqsh-version" content="2.0-qwen-edit-2511" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>نقش استودیو · Naqsh Studio</title>
+  <title>نقش استودیو · Qwen Edit</title>
   <meta name="description" content="استودیوی خلاقیت هوش مصنوعی رایگان و اوپن — تولید و ویرایش تصویر، حذف پس‌زمینه، ساخت گیف و دستیار هوشمند." />
   <link rel="preconnect" href="https://image.pollinations.ai" />
   <style>:root {
@@ -883,7 +883,7 @@ function registerLocales(dict) {
 let currentUser=null,cloudItems=[];
 const t=key=>i18n[lang][key]||i18n.en[key]||key;
 const pagesJobs=new Map();
-const HF_ORIGIN='https://manjushri-sdxl-turbo-img2img-cpu.hf.space';
+const HF_ORIGIN='https://lpx55-qwen-image-edit-2511-turbo-lightning.hf.space';
 const HF_API=HF_ORIGIN+'/gradio_api';
 const pagesWorkerURL=URL.createObjectURL(new Blob([PAGES_GIF_WORKER_CODE],{type:'text/javascript'}));
 function modal(id,open=true){$(id).classList.toggle('open',open);}
@@ -894,6 +894,8 @@ function updateAccount(){
   $('galleryUpload').hidden=true;$('settingsBtn').hidden=true;
   const pro=$('vidMode').querySelector('option[value="pro"]');if(pro){pro.disabled=true;pro.hidden=true;}
   $('vidMode').value='free';
+  $('renderStrength').closest('label').hidden=true;
+  $('renderModelTag').textContent='Qwen Edit 2511';
 }
 function initFeatures(){
   document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>modal(b.dataset.close,false));
@@ -958,43 +960,64 @@ async function pagesTranslate(prompt){
     if(!text||text.length>2200)throw Error('translation');return text;
   }catch{throw new Error(t('pagesTranslationError'));}
 }
-async function pagesReadEvent(response){
+async function pagesReadQueue(response,eventId,job){
   const reader=response.body.getReader(),decoder=new TextDecoder();let pending='';
   try{
     while(true){
       const {value,done}=await reader.read();if(done)break;
       pending+=decoder.decode(value,{stream:true}).replace(/\r\n/g,'\n');
-      if(pending.length>1000000)throw new Error(t('renderBadResult'));
+      if(pending.length>2_000_000)throw new Error(t('renderBadResult'));
       let at;
       while((at=pending.indexOf('\n\n'))!==-1){
         const block=pending.slice(0,at);pending=pending.slice(at+2);
-        const lines=block.split('\n'),event=lines.find(l=>l.startsWith('event:'))?.slice(6).trim();
-        const data=lines.filter(l=>l.startsWith('data:')).map(l=>l.slice(5).trim()).join('\n');
-        if(event==='error')throw new Error(t('pagesServiceError'));
-        if(event==='complete')return JSON.parse(data);
+        const raw=block.split('\n').filter(l=>l.startsWith('data:')).map(l=>l.slice(5).trim()).join('\n');
+        if(!raw)continue;
+        const data=JSON.parse(raw);
+        if(data.event_id&&data.event_id!==eventId)continue;
+        if(data.msg==='estimation'){job.rank=data.rank;job.stage='queued';}
+        if(data.msg==='process_starts'){job.stage='rendering';delete job.rank;}
+        if(data.msg==='process_completed'){
+          if(!data.success){
+            const error=data.output?.error;
+            throw new Error((typeof error==='string'?error:'')+' — '+t('pagesServiceError'));
+          }
+          return data.output?.data;
+        }
+        if(data.msg==='queue_full')throw new Error(t('pagesServiceError'));
       }
     }
     throw new Error(t('renderBadResult'));
   }finally{await reader.cancel().catch(()=>{});reader.releaseLock();}
 }
 async function runPagesRender(job,input){
-  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),340000);
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),480000);
   try{
-    job.status='processing';
-    const prompt=await pagesTranslate(input.prompt);job.prompt=prompt;
+    job.status='processing';job.stage='translating';
+    const translated=await pagesTranslate(input.prompt);
+    const prompt='Edit the provided image according to this request: '+translated+'. Apply the requested material, lighting and environment changes visibly while keeping unrelated content unchanged. Use clean, physically plausible materials; do not add cracks, damage or heavy weathering unless explicitly requested. If landscaping is requested, place planting on the ground around the building, not on its roof, unless requested otherwise.';
+    job.prompt=prompt;job.stage='uploading';
     const blob=await(await fetch(input.image)).blob();const form=new FormData();form.append('files',blob,'source.jpg');
     const up=await(await pagesCheckedFetch(HF_API+'/upload',{method:'POST',body:form,signal:controller.signal})).json();
     if(!Array.isArray(up)||typeof up[0]!=='string')throw new Error(t('renderBadResult'));
-    const payload={data:[{path:up[0],meta:{_type:'gradio.FileData'}},prompt,5,0,input.strength]};
-    const call=await(await pagesCheckedFetch(HF_API+'/call/predict',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:controller.signal})).json();
-    if(typeof call.event_id!=='string'||!/^[a-zA-Z0-9]+$/.test(call.event_id))throw new Error(t('renderBadResult'));
-    const events=await pagesCheckedFetch(HF_API+'/call/predict/'+call.event_id,{signal:controller.signal});
-    const result=await pagesReadEvent(events),url=result?.[0]?.url;
+    // Read the live function ID: public Spaces can change their component layout.
+    const config=await(await pagesCheckedFetch(HF_ORIGIN+'/config',{signal:controller.signal})).json();
+    const infer=config.dependencies?.find(d=>d.api_name==='infer'&&d.backend_fn);
+    if(!infer||!Array.isArray(infer.inputs)||infer.inputs.length!==12)throw new Error(t('pagesContractChanged'));
+    const session=crypto.randomUUID().replaceAll('-','');
+    const gallery=[{image:{path:up[0],meta:{_type:'gradio.FileData'}},caption:null}];
+    const params=[gallery,prompt,42,false,1.0,4,768,1024,false,1,false,false];
+    const body={data:params,fn_index:infer.id,session_hash:session,trigger_id:null,event_data:null};
+    const join=await(await pagesCheckedFetch(HF_API+'/queue/join',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:controller.signal})).json();
+    if(typeof join.event_id!=='string')throw new Error(t('renderBadResult'));
+    job.stage='queued';
+    const stream=await pagesCheckedFetch(HF_API+'/queue/data?session_hash='+encodeURIComponent(session),{signal:controller.signal});
+    const result=await pagesReadQueue(stream,join.event_id,job),url=result?.[0]?.[0]?.image?.url;
     if(typeof url!=='string'||!url.startsWith(HF_ORIGIN+'/gradio_api/file='))throw new Error(t('renderBadResult'));
+    job.stage='downloading';
     const r=await pagesCheckedFetch(url,{signal:controller.signal}),out=await r.blob();
-    if(!['image/png','image/jpeg','image/webp'].includes(out.type)||out.size>5000000)throw new Error(t('renderBadResult'));
+    if(!['image/png','image/jpeg','image/webp'].includes(out.type)||out.size>10_000_000)throw new Error(t('renderBadResult'));
     job.image=await new Promise((resolve,reject)=>{const fr=new FileReader();fr.onload=()=>resolve(fr.result);fr.onerror=reject;fr.readAsDataURL(out);});
-    job.model='SDXL Turbo · browser direct';job.status='complete';
+    job.model='Qwen Image Edit 2511 · Lightning';job.status='complete';job.stage='complete';
   }catch(e){job.status='failed';job.error=e.name==='AbortError'?t('renderTimeout'):(e.message||t('pagesServiceError'));}
   finally{clearTimeout(timer);}
 }
@@ -1018,6 +1041,26 @@ function registerPagesLocales(dict){
       pagesServiceError:code==='fa'?'سرویس عمومی ممکن است شلوغ، محدود یا از شبکه تو غیرقابل دسترس باشد. عکس دیگری جایگزین نمی‌شود؛ کمی بعد تلاش کن.':'The public service may be busy, limited or blocked on your network. No substitute image is generated. Try later.',
       pagesTranslationError:code==='fa'?'ترجمه خودکار در دسترس نیست؛ لطفاً پرامپت کوتاه انگلیسی وارد کن.':'Automatic translation is unavailable. Please enter a short English prompt.'});
   });
+  const modelNotes={
+    fa:'موتور جدید Qwen Image Edit 2511 / Lightning، سرویس عمومی بیرونی روی GPU اشتراکی. ارسال عکس تا ضلع بلند ۱۰۲۴ پیکسل؛ خروجی واقعی به سرویس بستگی دارد. سهمیه و صف ممکن است مانع اجرا شوند. حفظ هندسه تضمین مطلق نیست. کنترل میزان تغییر مدل قبلی حذف شده چون این موتور آن پارامتر را ندارد.',
+    en:'New engine: Qwen Image Edit 2511 / Lightning, an external public shared-GPU service. Input up to 1024 pixels on the long side; actual output depends on the service. Queues and quotas may block jobs. Geometry is not guaranteed. The old strength slider is removed because this model does not support that parameter.'
+  };
+  const descriptions={
+    ar:'محرك Qwen Image Edit 2511 / Lightning على GPU عام مشترك؛ إدخال حتى 1024 بكسل. قد تمنع الحصة أو الطوابير التنفيذ. لا ضمان للهندسة. أزيل تحكم القوة غير المدعوم.',
+    tr:'Qwen Image Edit 2511 / Lightning, dış ortak GPU servisi. En uzun kenar 1024 piksel. Kota ve kuyruk sınırlamaları olabilir. Geometri garantisi yok. Desteklenmeyen güç kaydırıcısı kaldırıldı.',
+    de:'Qwen Image Edit 2511 / Lightning, externer öffentlicher GPU-Dienst. Eingabe bis 1024 Pixel lange Seite. Quoten/Warteschlangen können Jobs blockieren. Geometrie nicht garantiert. Nicht unterstützter Stärke-Regler entfernt.',
+    fr:'Qwen Image Edit 2511 / Lightning, service GPU public externe. Entrée jusqu’à 1024 pixels. Quotas/files possibles. Géométrie non garantie. Curseur d’intensité non pris en charge supprimé.',
+    es:'Qwen Image Edit 2511 / Lightning, GPU público externo. Entrada de hasta 1024 píxeles. Cuotas y colas pueden impedir tareas. Geometría no garantizada. Se quitó el control de intensidad no compatible.',
+    ru:'Qwen Image Edit 2511 / Lightning, внешний публичный GPU-сервис. Вход до 1024 пикселей. Возможны квоты и очереди. Геометрия не гарантируется. Неподдерживаемый регулятор силы удалён.',
+    zh:'新引擎 Qwen Image Edit 2511 / Lightning，外部共享 GPU 公共服务。输入长边最大 1024 像素。配额和排队可能阻止任务；不保证几何完全一致。已移除不受支持的强度滑块。',
+    ja:'Qwen Image Edit 2511 / Lightning、外部の共有 GPU 公開サービス。入力の長辺は最大 1024 ピクセル。制限や待ち行列で実行できない場合があります。形状の完全保持は保証されません。未対応の強度スライダーを削除しました。'
+  };
+  codes.forEach(code=>{
+    dict[code].renderProviderLabel='Qwen Image Edit 2511 · Lightning';
+    dict[code].renderProviderNote=modelNotes[code]||descriptions[code];
+    dict[code].pagesContractChanged=code==='fa'?'رابط سرویس بیرونی تغییر کرده؛ برای جلوگیری از نتیجه اشتباه درخواست متوقف شد.':'The provider interface changed. Request stopped to avoid an incorrect result.';
+  });
+
 }
 
 </script>
@@ -1116,15 +1159,14 @@ async function selectRenderFile(file){
   try {
     const img=new Image(); await new Promise((resolve,reject)=>{img.onload=resolve;img.onerror=()=>reject(new Error(renderText('renderBadFile')));img.src=url;});
     if(img.naturalWidth*img.naturalHeight>40_000_000) throw new Error(renderText('renderBadFile'));
-    // Letterbox rather than stretch: upstream always processes a square 512 image.
-    const scale=512/Math.max(img.naturalWidth,img.naturalHeight);
+    // Instruction editing uses the actual image, not a padded 512px reconstruction.
+    const scale=Math.min(1,1024/Math.max(img.naturalWidth,img.naturalHeight));
     const w=Math.max(1,Math.round(img.naturalWidth*scale)),h=Math.max(1,Math.round(img.naturalHeight*scale));
-    const x=Math.floor((512-w)/2),y=Math.floor((512-h)/2);
-    const canvas=document.createElement('canvas');canvas.width=canvas.height=512;
-    const ctx=canvas.getContext('2d');ctx.fillStyle='#dedede';ctx.fillRect(0,0,512,512);ctx.drawImage(img,x,y,w,h);
-    renderState.image=canvas.toDataURL('image/jpeg',0.92);renderState.frame={x,y,w,h};
-    const source=document.createElement('canvas');source.width=w;source.height=h;source.getContext('2d').drawImage(canvas,x,y,w,h,0,0,w,h);
-    $('renderSource').src=source.toDataURL('image/jpeg',0.95);
+    const source=document.createElement('canvas');source.width=w;source.height=h;
+    source.getContext('2d').drawImage(img,0,0,w,h);
+    renderState.image=source.toDataURL('image/jpeg',0.95);
+    renderState.frame={w,h,native:true};
+    $('renderSource').src=renderState.image;
     $('renderFileInfo').textContent=`${file.name} · ${img.naturalWidth}×${img.naturalHeight} → ${w}×${h}`;
     $('renderSourceWrap').hidden=false;clearRenderOutput();
     $('renderConsent').checked=false;updateRenderUI();
@@ -1132,6 +1174,7 @@ async function selectRenderFile(file){
   finally{URL.revokeObjectURL(url);}
 }
 async function cropRender(data,frame){
+  if(frame.native) return data;
   const im=new Image();await new Promise((res,rej)=>{im.onload=res;im.onerror=()=>rej(new Error(renderText('renderBadResult')));im.src=data;});
   const c=document.createElement('canvas');c.width=frame.w;c.height=frame.h;
   c.getContext('2d').drawImage(im,frame.x/512*im.width,frame.y/512*im.height,frame.w/512*im.width,frame.h/512*im.height,0,0,frame.w,frame.h);
@@ -1145,12 +1188,12 @@ async function runRender(){
   const finalPrompt=($('renderKeep').checked?'Preserve the input shape, composition and camera viewpoint. ':'')+prompt;
   renderState.busy=true;renderState.started=Date.now();renderState.lastPrompt=prompt;clearRenderOutput();updateRenderUI();
   $('renderProgress').hidden=false; $('renderRun').textContent=renderText('renderWorking');
-  const elapsed=()=>{$('renderElapsed').textContent=renderText('renderWait')+' · '+Math.floor((Date.now()-renderState.started)/1000)+' s';};
+  const elapsed=()=>{const rank=pagesJobs.get(renderState.job)?.rank; $('renderElapsed').textContent=renderText('renderWait')+' · '+Math.floor((Date.now()-renderState.started)/1000)+' s'+(Number.isInteger(rank)?' · Queue '+(rank+1):'');};
   elapsed();const timer=setInterval(elapsed,1000);
   try{
     const job=await api('/api/img2img','POST',{image,prompt:finalPrompt,strength:Number($('renderStrength').value)/100,consent:$('renderConsent').checked});
     renderState.job=job.id;
-    const deadline=Date.now()+360000;
+    const deadline=Date.now()+510000;
     while(Date.now()<deadline){
       await new Promise(r=>setTimeout(r,1800));
       const result=await api('/api/img2img/jobs/'+encodeURIComponent(job.id));
@@ -1159,7 +1202,8 @@ async function runRender(){
         if(typeof result.image!=='string' || !/^data:image\/(png|jpeg|webp);base64,/.test(result.image)) throw new Error(renderText('renderBadResult'));
         const output=await cropRender(result.image,frame);renderState.output=output;
         $('renderAfter').src=output;$('renderBefore').src=before;
-        $('renderCompare').style.aspectRatio=`${frame.w} / ${frame.h}`;
+        await $('renderAfter').decode();
+        $('renderCompare').style.aspectRatio=`${$('renderAfter').naturalWidth} / ${$('renderAfter').naturalHeight}`;
         $('renderCompareRange').value='50';renderCompare();
         $('renderOutputWrap').hidden=false;$('renderEmpty').hidden=true;
         $('renderStatus').textContent=renderText('renderReady');
@@ -1183,7 +1227,7 @@ function initRender(){
   ['dragleave','drop'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove('dragover');if(ev==='drop')selectRenderFile(e.dataTransfer.files[0]);}));
   $('renderRun').onclick=runRender;
   $('renderDownload').onclick=()=>{if(renderState.output)downloadUrl(renderState.output,'naqsh-render.png');};
-  $('renderSave').onclick=()=>{if(renderState.output)saveToGallery(renderState.output,renderState.lastPrompt,'SDXL Turbo · img2img');};
+  $('renderSave').onclick=()=>{if(renderState.output)saveToGallery(renderState.output,renderState.lastPrompt,'Qwen Image Edit 2511 · Lightning');};
   $('renderCompareRange').oninput=renderCompare;
   const prompts={
     architecture:{fa:'رندر معماری واقع‌گرایانه، بتن اکسپوز و چوب گردو، نور گرم غروب، محوطه سبز طبیعی، سایه‌های واقعی',en:'Photorealistic architectural visualization, exposed concrete and walnut wood, warm golden hour sunlight, natural landscaping, realistic shadows'},
@@ -1852,6 +1896,5 @@ $('galleryClear').addEventListener('click',async()=>{
 })();
 
 </script>
-<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a631e70398c2d96e',t:'MTc5NjEyNjEyMQ=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a631e70398c2d96e',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script><script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
 </body>
 </html>
