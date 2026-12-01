@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="fa" dir="rtl">
 <head>
-  <meta charset="UTF-8" /><meta name="naqsh-version" content="2.0-qwen-edit-2511" />
+  <meta charset="UTF-8" /><meta name="naqsh-version" content="2.1-png-download-fix" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>نقش استودیو · Qwen Edit</title>
   <meta name="description" content="استودیوی خلاقیت هوش مصنوعی رایگان و اوپن — تولید و ویرایش تصویر، حذف پس‌زمینه، ساخت گیف و دستیار هوشمند." />
@@ -1226,7 +1226,7 @@ function initRender(){
   ['dragover','dragenter'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add('dragover');}));
   ['dragleave','drop'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove('dragover');if(ev==='drop')selectRenderFile(e.dataTransfer.files[0]);}));
   $('renderRun').onclick=runRender;
-  $('renderDownload').onclick=()=>{if(renderState.output)downloadUrl(renderState.output,'naqsh-render.png');};
+  $('renderDownload').onclick=async()=>{if(!renderState.output)return;const b=$('renderDownload');b.disabled=true;try{await downloadUrl(renderState.output,'naqsh-render.png');}finally{b.disabled=false;}};
   $('renderSave').onclick=()=>{if(renderState.output)saveToGallery(renderState.output,renderState.lastPrompt,'Qwen Image Edit 2511 · Lightning');};
   $('renderCompareRange').oninput=renderCompare;
   const prompts={
@@ -1531,13 +1531,37 @@ $("downloadAllBtn").addEventListener("click", async () => {
   a.click();
 });
 
-async function downloadUrl(url, name) {
-  try {
-    const response=await fetch(url);if(!response.ok)throw new Error('HTTP '+response.status);
-    const blob=await response.blob(),local=URL.createObjectURL(blob),a=document.createElement('a');
-    a.href=local;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(local),30000);
-  } catch(e) {toast(t('error')+': '+e.message);}
+/* Re-encode raster downloads to their requested format; do not only rename them. */
+async function prepareDownloadBlob(blob,name){
+  const ext=name.toLowerCase().split('.').pop();
+  if(!['png','jpg','jpeg'].includes(ext))return blob;
+  const source=URL.createObjectURL(blob);
+  try{
+    const image=new Image();
+    await new Promise((resolve,reject)=>{image.onload=resolve;image.onerror=()=>reject(new Error('Downloaded image could not be decoded'));image.src=source;});
+    if(!image.naturalWidth||!image.naturalHeight||image.naturalWidth*image.naturalHeight>40_000_000)throw new Error('Invalid image dimensions');
+    const canvas=document.createElement('canvas');canvas.width=image.naturalWidth;canvas.height=image.naturalHeight;
+    const ctx=canvas.getContext('2d');
+    const mime=ext==='png'?'image/png':'image/jpeg';
+    if(mime==='image/jpeg'){ctx.fillStyle='#fff';ctx.fillRect(0,0,canvas.width,canvas.height);}
+    ctx.drawImage(image,0,0);
+    const encoded=await new Promise(resolve=>canvas.toBlob(resolve,mime,0.95));
+    if(!encoded||encoded.type!==mime)throw new Error('Image encoding failed');
+    return encoded;
+  }finally{URL.revokeObjectURL(source);}
 }
+async function downloadUrl(url,name){
+  try{
+    const response=await fetch(url);if(!response.ok)throw new Error('HTTP '+response.status);
+    const blob=await prepareDownloadBlob(await response.blob(),name);
+    const local=URL.createObjectURL(blob),a=document.createElement('a');
+    a.href=local;a.download=name;a.style.display='none';
+    document.body.appendChild(a);a.click();a.remove();
+    setTimeout(()=>URL.revokeObjectURL(local),120000);
+    return true;
+  }catch(e){toast(t('error')+': '+e.message);return false;}
+}
+
 
 /* ---------- prompt enhancer ---------- */
 $("enBtn").addEventListener("click", async () => {
